@@ -1,5 +1,5 @@
 // GiftsUP «Ракетка»: общий раунд для всех игроков.
-// Запуск: npm i && PORT=8080 BOT_TOKEN=123:abc node server.js   (за nginx/Caddy с TLS → wss://)
+// Запуск: npm i && PORT=8080 BOT_TOKEN=123:abc ADMIN_KEY=секрет node server.js   (за nginx/Caddy с TLS → wss://)
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
@@ -26,9 +26,250 @@ function verifyInit(initData) {       // проверка подписи Telegra
   } catch { return null; }
 }
 
+// ===================================================================
+//  HTTP API: промокоды, админ-панель, статистика, рефералы
+//  Переменные окружения (Render → Environment):
+//    ADMIN_KEY     — секретный ключ входа в админ-панель (обязательно, длинный и случайный)
+//    BOT_TOKEN     — токен бота (проверка подписи Telegram)
+//    BOT_USERNAME  — имя бота без @ (для реферальной ссылки)
+//    APP_SHORT_NAME— (необязательно) short name мини-приложения для ссылки t.me/бот/приложение
+//    DATA_DIR      — папка для db.json (на Render подключите Disk и укажите его путь, иначе данные сотрутся при перезапуске)
+//    ALLOWED_ORIGIN— (необязательно) адрес сайта игры для CORS, по умолчанию *
+//    WEB_ONE_PER_IP— 1 (по умолчанию): с сайта один и тот же промокод активируется один раз с одного IP; 0 — выключить
+// ===================================================================
+const fs = require('fs');
+const path = require('path');
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const BOT_USERNAME = (process.env.BOT_USERNAME || '').replace(/^@/, '');
+const APP_SHORT_NAME = process.env.APP_SHORT_NAME || '';
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
+const WEB_ONE_PER_IP = process.env.WEB_ONE_PER_IP !== '0';
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+const SPENT_MAX_STEP = 50e6;                  // максимум роста «потрачено» за один запрос, ₽
+// Неделя: с понедельника 00:00 по UTC до следующего понедельника
+function weekStart() { const d = new Date(), day = (d.getUTCDay() + 6) % 7; return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - day); }
+const REF_REWARD = 100;                       // GRAM рефереру и приглашённому
+const ADMIN_TTL = 12 * 3600 * 1000;
+
+// ---------- хранилище (JSON-файл, запись атомарная) ----------
+let db = { promos: {}, players: {}, events: [] };
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
+try { const d = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); db = Object.assign(db, d); } catch {}
+let saveT = null;
+function saveNow() {
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(DB_FILE + '.tmp', JSON.stringify(db)); fs.renameSync(DB_FILE + '.tmp', DB_FILE); }
+  catch (e) { console.error('db save error:', e.message); }
+}
+function save() { if (!saveT) saveT = setTimeout(() => { saveT = null; saveNow(); }, 1000); }
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { saveNow(); process.exit(0); });
+
+// ---------- вспомогательное ----------
+function verifyInitFull(initData) {           // подпись Telegram + свежесть (7 суток)
+  try {
+    if (!BOT_TOKEN || !initData) return null;
+    const p = new URLSearchParams(initData), hash = p.get('hash'); p.delete('hash');
+    const str = [...p.entries()].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+    const key = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
+    const calc = crypto.createHmac('sha256', key).update(str).digest('hex');
+    if (!hash || calc.length !== hash.length || !crypto.timingSafeEqual(Buffer.from(calc), Buffer.from(hash))) return null;
+    const ad = +p.get('auth_date'); if (!ad || Date.now() / 1000 - ad > 7 * 86400) return null;
+    const u = JSON.parse(p.get('user'));
+    const name = u.username ? '@' + u.username : [u.first_name, u.last_name].filter(Boolean).join(' ') || 'user';
+    const dn = String(u.first_name || u.username || 'Игрок').slice(0, 20);
+    return { id: 'tg' + u.id, raw: String(u.id), name, dn, web: false };
+  } catch { return null; }
+}
+function identify(body) {
+  const init = typeof body.initData === 'string' ? body.initData : '';
+  if (init) {
+    if (!BOT_TOKEN) return { err: 'На сервере не задан BOT_TOKEN' };
+    const u = verifyInitFull(init); return u || { err: 'Не удалось проверить аккаунт Telegram. Откройте игру заново' };
+  }
+  const w = body.webId;
+  if (typeof w === 'string' && /^[A-Za-z0-9]{8,64}$/.test(w)) return { id: 'web:' + w, raw: 'web:' + w.slice(0, 10), name: 'Web ' + w.slice(0, 6), dn: 'Web ' + w.slice(0, 4), web: true };
+  return { err: 'Не удалось определить игрока. Обновите страницу' };
+}
+function player(u) {
+  let p = db.players[u.id];
+  if (!p) p = db.players[u.id] = { id: u.id, raw: u.raw, name: u.name, web: !!u.web, visits: 0, caseOpens: 0, invited: 0, earned: 0, pending: 0, promoUses: 0, firstSeen: Date.now(), lastSeen: Date.now(), referredBy: null, refClaimed: false, spent: 0, wspent: 0, wk: 0, sb: false, dn: u.dn || u.name };
+  p.name = u.name; p.dn = u.dn || p.dn || u.name; if (typeof p.spent !== 'number') p.spent = 0; p.lastSeen = Date.now(); return p;
+}
+function logEvent(p, event) { db.events.unshift({ id: p.raw, name: p.name, event, at: Date.now() }); if (db.events.length > 300) db.events.length = 300; }
+const rl = new Map();
+function limited(ip, key, max, ms) {
+  const k = key + ':' + ip, now = Date.now(); let e = rl.get(k);
+  if (!e || e.reset < now) e = { n: 0, reset: now + ms }; e.n++; rl.set(k, e); return e.n > max;
+}
+setInterval(() => { const now = Date.now(); for (const [k, e] of rl) if (e.reset < now) rl.delete(k); }, 60000).unref();
+const clientIp = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+
+// ---------- админ-токен (подписанный, переживает перезапуск) ----------
+const adminSecret = () => crypto.createHash('sha256').update('admin-token:' + ADMIN_KEY).digest();
+function makeToken() { const pl = Buffer.from(JSON.stringify({ exp: Date.now() + ADMIN_TTL, n: crypto.randomBytes(8).toString('hex') })).toString('base64url'); return pl + '.' + crypto.createHmac('sha256', adminSecret()).update(pl).digest('base64url'); }
+function checkToken(tok) {
+  try {
+    if (!ADMIN_KEY || !tok) return false;
+    const [pl, sig] = tok.split('.'), exp = crypto.createHmac('sha256', adminSecret()).update(pl).digest('base64url');
+    if (!sig || sig.length !== exp.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(exp))) return false;
+    return JSON.parse(Buffer.from(pl, 'base64url').toString()).exp > Date.now();
+  } catch { return false; }
+}
+
+// ---------- маршруты ----------
+const routes = {};
+const ok = (extra) => Object.assign({ ok: true }, extra || {});
+const fail = (status, error) => ({ status, body: { ok: false, error } });
+
+routes['POST /api/promo/redeem'] = (req, b, ip) => {
+  if (limited(ip, 'redeem', 20, 60000)) return fail(429, 'Слишком много попыток. Подождите минуту');
+  const u = identify(b); if (u.err) return fail(400, u.err);
+  const code = String(b.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const pr = db.promos[code];
+  if (!code || !pr) return fail(404, 'Промокод не найден');
+  pr.redeemedBy = pr.redeemedBy || [];
+  if (pr.redeemedBy.includes(u.id)) return ok({ rewardType: pr.rewardType, amount: pr.amount, alreadyRedeemed: true });
+  if (!pr.active) return fail(400, 'Промокод отключён');
+  if (pr.used >= pr.limit) return fail(400, 'Лимит активаций исчерпан');
+  if (u.web && WEB_ONE_PER_IP) {
+    pr.ips = pr.ips || [];
+    const h = sha('ip:' + ip).slice(0, 16);
+    if (pr.ips.includes(h)) return fail(400, 'С этого устройства промокод уже активирован');
+    pr.ips.push(h);
+  }
+  const p = player(u);
+  pr.redeemedBy.push(u.id); pr.used++; p.promoUses++; save();
+  return ok({ rewardType: pr.rewardType, amount: pr.amount, alreadyRedeemed: false });
+};
+
+routes['POST /api/track'] = (req, b, ip) => {
+  if (limited(ip, 'track', 60, 60000)) return fail(429, 'Слишком часто');
+  const u = identify(b); if (u.err) return fail(400, u.err);
+  const ev = b.event === 'case_open' ? 'case_open' : b.event === 'sync' ? 'sync' : 'visit';
+  const p = player(u);
+  const sp = Math.round(+b.spent * 100) / 100;      // всего потрачено в ₽ (считает клиент; растёт только вверх)
+  const first = !p.sb; p.sb = true;                  // первый отчёт игрока — это его прежняя история, в недельный топ не идёт
+  if (Number.isFinite(sp) && sp > p.spent) {
+    const prev = p.spent; p.spent = Math.min(sp, p.spent + SPENT_MAX_STEP, 1e12);
+    if (!first) { const wk = weekStart(); if (p.wk !== wk) { p.wk = wk; p.wspent = 0; } p.wspent += p.spent - prev; }
+  }
+  if (ev === 'visit') p.visits++; else if (ev === 'case_open') p.caseOpens++;
+  if (ev !== 'sync') logEvent(p, ev);
+  save(); return ok();
+};
+
+routes['POST /api/top'] = (req, b, ip) => {                 // публичный топ по сумме трат (₽): неделя или всё время
+  if (limited(ip, 'top', 30, 60000)) return fail(429, 'Слишком часто');
+  const me = identify(b), meId = me.err ? '' : me.id;
+  const week = b.period !== 'all', wk = weekStart();
+  const val = p => week ? (p.wk === wk ? p.wspent || 0 : 0) : p.spent;
+  const sorted = Object.values(db.players).filter(p => val(p) > 0).sort((a, c) => val(c) - val(a));
+  const top = sorted.slice(0, 20).map((p, i) => ({ rank: i + 1, name: p.dn || p.name, spent: Math.round(val(p)), me: p.id === meId }));
+  const idx = sorted.findIndex(p => p.id === meId);
+  return ok({ period: week ? 'week' : 'all', endsAt: wk + 7 * 86400000, top, me: idx < 0 ? null : { rank: idx + 1, spent: Math.round(val(sorted[idx])) }, total: sorted.length });
+};
+
+routes['POST /api/referral/register'] = (req, b, ip) => {
+  if (limited(ip, 'ref', 40, 60000)) return fail(429, 'Слишком часто');
+  const u = identify(b); if (u.err) return fail(400, u.err);
+  if (u.web) return fail(400, 'Рефералы доступны только в Telegram');
+  const p = player(u);
+  const m = /^ref_?(\d{3,15})$/.exec(String(b.startParam || ''));
+  if (m && !p.referredBy && !p.refClaimed && p.caseOpens === 0 && 'tg' + m[1] !== u.id) {
+    const r = db.players['tg' + m[1]];
+    if (r) { p.referredBy = r.raw; r.invited++; save(); }
+  }
+  const link = BOT_USERNAME ? `https://t.me/${BOT_USERNAME}${APP_SHORT_NAME ? '/' + APP_SHORT_NAME : ''}?startapp=ref_${u.raw}` : '';
+  return ok({ link, invited: p.invited, earned: p.earned });
+};
+routes['POST /api/referral/claim'] = (req, b, ip) => {       // друг открыл первый кейс
+  if (limited(ip, 'ref', 40, 60000)) return fail(429, 'Слишком часто');
+  const u = identify(b); if (u.err) return fail(400, u.err);
+  const p = db.players[u.id];
+  if (!p || u.web || !p.referredBy || p.refClaimed) return ok({ granted: false });
+  p.refClaimed = true;
+  const r = db.players['tg' + p.referredBy];
+  if (r) { r.pending += REF_REWARD; r.earned += REF_REWARD; }
+  save(); return ok({ granted: true, amount: REF_REWARD });
+};
+routes['POST /api/referral/collect'] = (req, b, ip) => {     // реферер забирает накопленное
+  if (limited(ip, 'ref', 40, 60000)) return fail(429, 'Слишком часто');
+  const u = identify(b); if (u.err) return fail(400, u.err);
+  const p = db.players[u.id]; if (!p || !p.pending) return ok({ amount: 0 });
+  const amount = p.pending; p.pending = 0; save(); return ok({ amount });
+};
+
+// ----- админка -----
+routes['POST /api/admin/login'] = (req, b, ip) => {
+  if (!ADMIN_KEY) return fail(500, 'ADMIN_KEY не задан на сервере (Render → Environment)');
+  if (limited(ip, 'adminfail', 8, 15 * 60000)) return fail(429, 'Слишком много попыток. Попробуйте позже');
+  const a = crypto.createHash('sha256').update(String(b.key || '')).digest(), k = crypto.createHash('sha256').update(ADMIN_KEY).digest();
+  if (!crypto.timingSafeEqual(a, k)) return fail(403, 'Неверный ключ');
+  rl.delete('adminfail:' + ip); return ok({ token: makeToken() });
+};
+const adminRoutes = {};
+adminRoutes['GET /api/admin/stats'] = () => {
+  const now = Date.now(), pl = Object.values(db.players);
+  const online = Math.max(clients.size, pl.filter(p => now - p.lastSeen < 5 * 60000).length);
+  return ok({
+    online, totalPlayers: pl.length,
+    activeDay: pl.filter(p => now - p.lastSeen < 86400000).length,
+    activeWeek: pl.filter(p => now - p.lastSeen < 7 * 86400000).length,
+    caseOpens: pl.reduce((a, p) => a + p.caseOpens, 0),
+    promoCount: Object.keys(db.promos).length,
+    referrals: pl.reduce((a, p) => a + p.invited, 0),
+    events: db.events.slice(0, 30)
+  });
+};
+adminRoutes['GET /api/admin/players'] = (req, b, ip, url) => {
+  const q = (url.searchParams.get('q') || '').trim().toLowerCase().replace(/^@/, '');
+  let pl = Object.values(db.players);
+  if (q) pl = pl.filter(p => p.raw.toLowerCase().includes(q) || p.name.toLowerCase().replace(/^@/, '').includes(q));
+  pl.sort((a, b2) => b2.lastSeen - a.lastSeen);
+  return ok({ players: pl.slice(0, 30).map(p => ({ id: p.raw, name: p.name, visits: p.visits, caseOpens: p.caseOpens, invited: p.invited, promoUses: p.promoUses, firstSeen: p.firstSeen, lastSeen: p.lastSeen, referredBy: p.referredBy })) });
+};
+adminRoutes['GET /api/admin/promos'] = () => ok({
+  promos: Object.values(db.promos).sort((a, b2) => b2.createdAt - a.createdAt).map(p => ({ code: p.code, rewardType: p.rewardType, amount: p.amount, limit: p.limit, used: p.used, active: p.active }))
+});
+adminRoutes['POST /api/admin/promos/create'] = (req, b) => {
+  const code = String(b.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const type = b.rewardType === 'chest' ? 'chest' : b.rewardType === 'gram' ? 'gram' : '';
+  const amount = +b.amount, limit = +b.limit;
+  if (!/^[A-Z0-9]{3,24}$/.test(code)) return fail(400, 'Код: 3–24 символа, латиница и цифры');
+  if (!type) return fail(400, 'Неверный тип награды');
+  if (!(amount > 0) || amount > (type === 'chest' ? 1000 : 1000000) || (type === 'chest' && !Number.isInteger(amount))) return fail(400, 'Неверная сумма награды');
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000000) return fail(400, 'Лимит активаций: целое число от 1');
+  if (db.promos[code]) return fail(400, 'Такой промокод уже существует');
+  db.promos[code] = { code, rewardType: type, amount, limit, used: 0, active: true, createdAt: Date.now(), redeemedBy: [] };
+  save(); return ok();
+};
+adminRoutes['POST /api/admin/promos/disable'] = (req, b) => {
+  const p = db.promos[String(b.code || '').toUpperCase()]; if (!p) return fail(404, 'Промокод не найден');
+  p.active = false; save(); return ok();
+};
+
+function handleHttp(req, res) {
+  const cors = { 'access-control-allow-origin': ALLOWED_ORIGIN, 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization', 'access-control-max-age': '86400' };
+  const out = (status, body) => { res.writeHead(status, Object.assign({ 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, cors)); res.end(JSON.stringify(body)); };
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  let url; try { url = new URL(req.url, 'http://x'); } catch { return out(400, { ok: false, error: 'bad url' }); }
+  if (!url.pathname.startsWith('/api/')) { res.writeHead(200, Object.assign({ 'content-type': 'text/plain' }, cors)); return res.end('ok'); }
+  const key = req.method + ' ' + url.pathname, ip = clientIp(req);
+  const admin = adminRoutes[key], h = routes[key] || admin;
+  if (!h) return out(404, { ok: false, error: 'Not found' });
+  if (admin && !checkToken((req.headers.authorization || '').replace(/^Bearer /, ''))) return out(401, { ok: false, error: 'Сессия истекла. Войдите снова' });
+  let size = 0, chunks = [];
+  req.on('data', c => { size += c.length; if (size > 20000) { req.destroy(); } else chunks.push(c); });
+  req.on('end', () => {
+    let b = {}; if (chunks.length) { try { b = JSON.parse(Buffer.concat(chunks).toString()); } catch { return out(400, { ok: false, error: 'Неверный запрос' }); } }
+    try { const r = h(req, b || {}, ip, url); r.body ? out(r.status, r.body) : out(200, r); }
+    catch (e) { console.error('api error:', e); out(500, { ok: false, error: 'Ошибка сервера' }); }
+  });
+}
+
 const http = require('http');
 // HTTP-эндпоинт для проверки живости (Render/UptimeRobot) + WebSocket на том же порту
-const httpServer = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); });
+const httpServer = http.createServer(handleHttp);
 const wss = new WebSocketServer({ server: httpServer });
 httpServer.listen(PORT, '0.0.0.0');
 let round = null, hist = [];
