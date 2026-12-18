@@ -1,4 +1,3 @@
-
 // GiftsUP «Ракетка»: общий раунд для всех игроков.
 // Запуск: npm i && PORT=8080 BOT_TOKEN=123:abc ADMIN_KEY=секрет node server.js
 const crypto = require('crypto');
@@ -20,8 +19,7 @@ function crashFrom(seed) {
 function verifyInit(initData) {
   try {
     if (!BOT_TOKEN || !initData) return null;
-    const p = new URLSearchParams(initData), hash = p.get('hash');
-    p.delete('hash');
+    const p = new URLSearchParams(initData), hash = p.get('hash'); p.delete('hash');
     const str = [...p.entries()].map(([k, v]) => `${k}=${v}`).sort().join('\n');
     const key = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
     if (crypto.createHmac('sha256', key).update(str).digest('hex') !== hash) return null;
@@ -30,7 +28,9 @@ function verifyInit(initData) {
   } catch { return null; }
 }
 
-// Настройки
+// ===================================================================
+// HTTP API: промокоды, админ-панель, статистика, рефералы
+// ===================================================================
 const fs = require('fs');
 const path = require('path');
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
@@ -44,7 +44,6 @@ const SPENT_MAX_STEP = 50e6;
 const REF_REWARD = 100;
 const ADMIN_TTL = 12 * 3600 * 1000;
 
-// Хранилище
 let db = { promos: {}, players: {}, events: [] };
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
 try {
@@ -78,7 +77,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
   });
 }
 
-// Проверка Telegram
+// ---------- вспомогательное ----------
 function verifyInitFull(initData) {
   try {
     if (!BOT_TOKEN || !initData) return null;
@@ -89,14 +88,15 @@ function verifyInitFull(initData) {
     const calc = crypto.createHmac('sha256', key).update(str).digest('hex');
 
     if (!hash || calc.length !== hash.length ||
-      !crypto.timingSafeEqual(Buffer.from(calc), Buffer.from(hash))) return null;
+        !crypto.timingSafeEqual(Buffer.from(calc), Buffer.from(hash))) return null;
 
     const ad = +p.get('auth_date');
     if (!ad || Date.now() / 1000 - ad > 7 * 86400) return null;
 
     const u = JSON.parse(p.get('user'));
-    const name = u.username ? '@' + u.username :
-      [u.first_name, u.last_name].filter(Boolean).join(' ') || 'user';
+    const name = u.username
+      ? '@' + u.username
+      : [u.first_name, u.last_name].filter(Boolean).join(' ') || 'user';
     const dn = String(u.first_name || u.username || 'Игрок').slice(0, 20);
 
     return { id: 'tg' + u.id, raw: String(u.id), name, dn, web: false };
@@ -131,11 +131,22 @@ function player(u) {
 
   if (!p) {
     p = db.players[u.id] = {
-      id: u.id, raw: u.raw, name: u.name, web: !!u.web,
-      visits: 0, caseOpens: 0, invited: 0, earned: 0,
-      pending: 0, promoUses: 0, firstSeen: Date.now(),
-      lastSeen: Date.now(), referredBy: null,
-      refClaimed: false, spent: 0, dn: u.dn || u.name
+      id: u.id,
+      raw: u.raw,
+      name: u.name,
+      web: !!u.web,
+      visits: 0,
+      caseOpens: 0,
+      invited: 0,
+      earned: 0,
+      pending: 0,
+      promoUses: 0,
+      firstSeen: Date.now(),
+      lastSeen: Date.now(),
+      referredBy: null,
+      refClaimed: false,
+      spent: 0,
+      dn: u.dn || u.name
     };
   }
 
@@ -143,7 +154,6 @@ function player(u) {
   p.dn = u.dn || p.dn || u.name;
   if (typeof p.spent !== 'number') p.spent = 0;
   p.lastSeen = Date.now();
-
   return p;
 }
 
@@ -154,21 +164,17 @@ function logEvent(p, event) {
     event,
     at: Date.now()
   });
-
   if (db.events.length > 300) db.events.length = 300;
 }
 
 const rl = new Map();
 
 function limited(ip, key, max, ms) {
-  const k = key + ':' + ip;
-  const now = Date.now();
+  const k = key + ':' + ip, now = Date.now();
   let e = rl.get(k);
-
   if (!e || e.reset < now) e = { n: 0, reset: now + ms };
   e.n++;
   rl.set(k, e);
-
   return e.n > max;
 }
 
@@ -183,7 +189,7 @@ const clientIp = req =>
   String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
     .split(',')[0].trim();
 
-// Админ-токен
+// ---------- админ-токен ----------
 const adminSecret = () =>
   crypto.createHash('sha256').update('admin-token:' + ADMIN_KEY).digest();
 
@@ -193,8 +199,8 @@ function makeToken() {
     n: crypto.randomBytes(8).toString('hex')
   })).toString('base64url');
 
-  return pl + '.' + crypto.createHmac('sha256', adminSecret())
-    .update(pl).digest('base64url');
+  return pl + '.' +
+    crypto.createHmac('sha256', adminSecret()).update(pl).digest('base64url');
 }
 
 function checkToken(tok) {
@@ -206,13 +212,13 @@ function checkToken(tok) {
       .update(pl).digest('base64url');
 
     if (!sig || sig.length !== exp.length ||
-      !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(exp))) return false;
+        !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(exp))) return false;
 
     return JSON.parse(Buffer.from(pl, 'base64url').toString()).exp > Date.now();
   } catch { return false; }
 }
 
-// HTTP API
+// ---------- маршруты ----------
 const routes = {};
 const ok = extra => Object.assign({ ok: true }, extra || {});
 const fail = (status, error) => ({ status, body: { ok: false, error } });
@@ -231,8 +237,13 @@ routes['POST /api/promo/redeem'] = (req, b, ip) => {
 
   pr.redeemedBy = pr.redeemedBy || [];
 
-  if (pr.redeemedBy.includes(u.id))
-    return ok({ rewardType: pr.rewardType, amount: pr.amount, alreadyRedeemed: true });
+  if (pr.redeemedBy.includes(u.id)) {
+    return ok({
+      rewardType: pr.rewardType,
+      amount: pr.amount,
+      alreadyRedeemed: true
+    });
+  }
 
   if (!pr.active) return fail(400, 'Промокод отключён');
   if (pr.used >= pr.limit) return fail(400, 'Лимит активаций исчерпан');
@@ -253,41 +264,42 @@ routes['POST /api/promo/redeem'] = (req, b, ip) => {
   p.promoUses++;
   save();
 
-  return ok({ rewardType: pr.rewardType, amount: pr.amount, alreadyRedeemed: false });
+  return ok({
+    rewardType: pr.rewardType,
+    amount: pr.amount,
+    alreadyRedeemed: false
+  });
 };
 
 routes['POST /api/track'] = (req, b, ip) => {
-  if (limited(ip, 'track', 60, 60000))
-    return fail(429, 'Слишком часто');
+  if (limited(ip, 'track', 60, 60000)) return fail(429, 'Слишком часто');
 
   const u = identify(b);
   if (u.err) return fail(400, u.err);
 
-  const ev = b.event === 'case_open' ? 'case_open' :
-    b.event === 'sync' ? 'sync' : 'visit';
+  const ev = b.event === 'case_open'
+    ? 'case_open'
+    : b.event === 'sync' ? 'sync' : 'visit';
 
   const p = player(u);
   const sp = Math.round(+b.spent * 100) / 100;
 
-  if (Number.isFinite(sp) && sp > p.spent)
+  if (Number.isFinite(sp) && sp > p.spent) {
     p.spent = Math.min(sp, p.spent + SPENT_MAX_STEP, 1e12);
+  }
 
   if (ev === 'visit') p.visits++;
   else if (ev === 'case_open') p.caseOpens++;
 
   if (ev !== 'sync') logEvent(p, ev);
   save();
-
   return ok();
 };
 
 routes['POST /api/top'] = (req, b, ip) => {
-  if (limited(ip, 'top', 30, 60000))
-    return fail(429, 'Слишком часто');
+  if (limited(ip, 'top', 30, 60000)) return fail(429, 'Слишком часто');
 
-  const me = identify(b);
-  const meId = me.err ? '' : me.id;
-
+  const me = identify(b), meId = me.err ? '' : me.id;
   const sorted = Object.values(db.players)
     .filter(p => p.spent > 0)
     .sort((a, c) => c.spent - a.spent);
@@ -312,8 +324,7 @@ routes['POST /api/top'] = (req, b, ip) => {
 };
 
 routes['POST /api/referral/register'] = (req, b, ip) => {
-  if (limited(ip, 'ref', 40, 60000))
-    return fail(429, 'Слишком часто');
+  if (limited(ip, 'ref', 40, 60000)) return fail(429, 'Слишком часто');
 
   const u = identify(b);
   if (u.err) return fail(400, u.err);
@@ -322,8 +333,8 @@ routes['POST /api/referral/register'] = (req, b, ip) => {
   const p = player(u);
   const m = /^ref_?(\d{3,15})$/.exec(String(b.startParam || ''));
 
-  if (m && !p.referredBy && !p.refClaimed && p.caseOpens === 0 &&
-    'tg' + m[1] !== u.id) {
+  if (m && !p.referredBy && !p.refClaimed &&
+      p.caseOpens === 0 && 'tg' + m[1] !== u.id) {
     const r = db.players['tg' + m[1]];
     if (r) {
       p.referredBy = r.raw;
@@ -332,15 +343,15 @@ routes['POST /api/referral/register'] = (req, b, ip) => {
     }
   }
 
-  const link = BOT_USERNAME ?
-    `https://t.me/${BOT_USERNAME}${APP_SHORT_NAME ? '/' + APP_SHORT_NAME : ''}?startapp=ref_${u.raw}` : '';
+  const link = BOT_USERNAME
+    ? `https://t.me/${BOT_USERNAME}${APP_SHORT_NAME ? '/' + APP_SHORT_NAME : ''}?startapp=ref_${u.raw}`
+    : '';
 
   return ok({ link, invited: p.invited, earned: p.earned });
 };
 
 routes['POST /api/referral/claim'] = (req, b, ip) => {
-  if (limited(ip, 'ref', 40, 60000))
-    return fail(429, 'Слишком часто');
+  if (limited(ip, 'ref', 40, 60000)) return fail(429, 'Слишком часто');
 
   const u = identify(b);
   if (u.err) return fail(400, u.err);
@@ -350,8 +361,8 @@ routes['POST /api/referral/claim'] = (req, b, ip) => {
     return ok({ granted: false });
 
   p.refClaimed = true;
-
   const r = db.players['tg' + p.referredBy];
+
   if (r) {
     r.pending += REF_REWARD;
     r.earned += REF_REWARD;
@@ -362,8 +373,7 @@ routes['POST /api/referral/claim'] = (req, b, ip) => {
 };
 
 routes['POST /api/referral/collect'] = (req, b, ip) => {
-  if (limited(ip, 'ref', 40, 60000))
-    return fail(429, 'Слишком часто');
+  if (limited(ip, 'ref', 40, 60000)) return fail(429, 'Слишком часто');
 
   const u = identify(b);
   if (u.err) return fail(400, u.err);
@@ -377,8 +387,7 @@ routes['POST /api/referral/collect'] = (req, b, ip) => {
 
   return ok({ amount });
 };
-
-// Админка
+// ----- админка -----
 routes['POST /api/admin/login'] = (req, b, ip) => {
   if (!ADMIN_KEY)
     return fail(500, 'ADMIN_KEY не задан на сервере (Render → Environment)');
@@ -398,10 +407,11 @@ routes['POST /api/admin/login'] = (req, b, ip) => {
 const adminRoutes = {};
 
 adminRoutes['GET /api/admin/stats'] = () => {
-  const now = Date.now();
-  const pl = Object.values(db.players);
-
-  const online = clients.size;
+  const now = Date.now(), pl = Object.values(db.players);
+  const online = Math.max(
+    clients.size,
+    pl.filter(p => now - p.lastSeen < 5 * 60000).length
+  );
 
   return ok({
     online,
@@ -416,13 +426,17 @@ adminRoutes['GET /api/admin/stats'] = () => {
 };
 
 adminRoutes['GET /api/admin/players'] = (req, b, ip, url) => {
-  const q = (url.searchParams.get('q') || '').trim().toLowerCase().replace(/^@/, '');
+  const q = (url.searchParams.get('q') || '')
+    .trim().toLowerCase().replace(/^@/, '');
+
   let pl = Object.values(db.players);
 
-  if (q) pl = pl.filter(p =>
-    p.raw.toLowerCase().includes(q) ||
-    p.name.toLowerCase().replace(/^@/, '').includes(q)
-  );
+  if (q) {
+    pl = pl.filter(p =>
+      p.raw.toLowerCase().includes(q) ||
+      p.name.toLowerCase().replace(/^@/, '').includes(q)
+    );
+  }
 
   pl.sort((a, b2) => b2.lastSeen - a.lastSeen);
 
@@ -456,20 +470,22 @@ adminRoutes['GET /api/admin/promos'] = () => ok({
 
 adminRoutes['POST /api/admin/promos/create'] = (req, b) => {
   const code = String(b.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const type = b.rewardType === 'chest' ? 'chest' :
-    b.rewardType === 'gram' ? 'gram' : '';
+  const type = b.rewardType === 'chest'
+    ? 'chest'
+    : b.rewardType === 'gram' ? 'gram' : '';
 
-  const amount = +b.amount;
-  const limit = +b.limit;
+  const amount = +b.amount, limit = +b.limit;
 
   if (!/^[A-Z0-9]{3,24}$/.test(code))
     return fail(400, 'Код: 3–24 символа, латиница и цифры');
 
   if (!type) return fail(400, 'Неверный тип награды');
 
-  if (!(amount > 0) || amount > (type === 'chest' ? 1000 : 1000000) ||
-    (type === 'chest' && !Number.isInteger(amount)))
+  if (!(amount > 0) ||
+      amount > (type === 'chest' ? 1000 : 1000000) ||
+      (type === 'chest' && !Number.isInteger(amount))) {
     return fail(400, 'Неверная сумма награды');
+  }
 
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000000)
     return fail(400, 'Лимит активаций: целое число от 1');
@@ -477,9 +493,14 @@ adminRoutes['POST /api/admin/promos/create'] = (req, b) => {
   if (db.promos[code]) return fail(400, 'Такой промокод уже существует');
 
   db.promos[code] = {
-    code, rewardType: type, amount, limit,
-    used: 0, active: true,
-    createdAt: Date.now(), redeemedBy: []
+    code,
+    rewardType: type,
+    amount,
+    limit,
+    used: 0,
+    active: true,
+    createdAt: Date.now(),
+    redeemedBy: []
   };
 
   save();
@@ -492,11 +513,9 @@ adminRoutes['POST /api/admin/promos/disable'] = (req, b) => {
 
   p.active = false;
   save();
-
   return ok();
 };
 
-// HTTP
 function handleHttp(req, res) {
   const cors = {
     'access-control-allow-origin': ALLOWED_ORIGIN,
@@ -532,23 +551,28 @@ function handleHttp(req, res) {
 
   const key = req.method + ' ' + url.pathname;
   const ip = clientIp(req);
-  const admin = adminRoutes[key];
-  const h = routes[key] || admin;
+  const admin = adminRoutes[key], h = routes[key] || admin;
 
   if (!h) return out(404, { ok: false, error: 'Not found' });
 
   if (admin && !checkToken(
     (req.headers.authorization || '').replace(/^Bearer /, '')
   )) {
-    return out(401, { ok: false, error: 'Сессия истекла. Войдите снова' });
+    return out(401, {
+      ok: false,
+      error: 'Сессия истекла. Войдите снова'
+    });
   }
 
   let size = 0, chunks = [];
 
   req.on('data', c => {
     size += c.length;
-    if (size > 20000) req.destroy();
-    else chunks.push(c);
+    if (size > 20000) {
+      req.destroy();
+    } else {
+      chunks.push(c);
+    }
   });
 
   req.on('end', () => {
@@ -572,7 +596,6 @@ function handleHttp(req, res) {
   });
 }
 
-// WebSocket
 const http = require('http');
 const httpServer = http.createServer(handleHttp);
 const wss = new WebSocketServer({ server: httpServer });
@@ -587,23 +610,28 @@ const send = (ws, o) =>
 
 const all = o => clients.forEach(c => send(c, o));
 
-// Онлайн: отправка количества всем подключённым
-const pushOnline = () => {
-  all({ t: 'online', count: clients.size });
-};
+// Счётчик подключённых игроков
+const pushOnline = () => all({ t: 'online', count: clients.size });
 
-const list = () => round ?
-  [...round.bets.values()].map(b => ({
-    id: b.id, nm: b.nm, bet: b.amount, gb: b.gb, m: b.m
-  })) : [];
+const list = () => round
+  ? [...round.bets.values()].map(b => ({
+      id: b.id,
+      nm: b.nm,
+      bet: b.amount,
+      gb: b.gb,
+      m: b.m
+    }))
+  : [];
 
 let pt = null;
 
 const pushPlayers = () => {
-  if (!pt) pt = setTimeout(() => {
-    pt = null;
-    all({ t: 'players', list: list() });
-  }, 250);
+  if (!pt) {
+    pt = setTimeout(() => {
+      pt = null;
+      all({ t: 'players', list: list() });
+    }, 250);
+  }
 };
 
 function startRound() {
@@ -627,7 +655,6 @@ function fly() {
   round.flyAt = Date.now();
 
   all({ t: 'fly', startAt: round.flyAt });
-
   setTimeout(crash, Math.log(round.point) / SPEED * 1000);
 }
 
@@ -645,7 +672,7 @@ function crash() {
   setTimeout(startRound, PAUSE_MS);
 }
 
-// АРЕНА
+// ===== АРЕНА =====
 const AR_BET = +process.env.AR_BET_MS || 30000;
 const AR_SPIN = +process.env.AR_SPIN_MS || 6500;
 const AR_RES = +process.env.AR_RES_MS || 5500;
@@ -668,12 +695,13 @@ const A = {
   winner: null
 };
 
-const arList = () => [...A.bets.values()].map(b => ({
-  id: b.id,
-  nm: b.nm,
-  bet: b.bet,
-  c: b.c
-}));
+const arList = () =>
+  [...A.bets.values()].map(b => ({
+    id: b.id,
+    nm: b.nm,
+    bet: b.bet,
+    c: b.c
+  }));
 
 const arState = () => ({
   t: 'ar_state',
@@ -691,12 +719,16 @@ const arState = () => ({
 let apt = null;
 
 const arPush = () => {
-  if (!apt) apt = setTimeout(() => {
-    apt = null;
-    all({ t: 'ar_players', jp: A.jp, list: arList() });
-  }, 250);
+  if (!apt) {
+    apt = setTimeout(() => {
+      apt = null;
+      all({ t: 'ar_players', jp: A.jp, list: arList() });
+    }, 250);
+  }
 };
 
+// Новый раунд ждёт игроков. Таймер не запускается,
+// пока не появятся два разных участника.
 function arStart() {
   A.n++;
   A.seed = crypto.randomBytes(16).toString('hex');
@@ -705,15 +737,12 @@ function arStart() {
   A.bets = new Map();
   A.winner = null;
   A.off = Math.random() * 4;
-  A.end = Date.now() + AR_BET;
+  A.end = 0;
 
   all(arState());
-  setTimeout(arClose, AR_BET);
 }
 
 function arClose() {
-  // Меньше двух игроков — игра не начинается.
-  // Ставки возвращаются.
   if (A.bets.size < 2) {
     for (const b of A.bets.values()) {
       clients.forEach(c => {
@@ -728,10 +757,8 @@ function arClose() {
 
   const list = arList();
   const pot = list.reduce((a, p) => a + p.bet, 0);
-
-  const r = parseInt(
-    sha(A.seed + ':arena').slice(0, 13), 16
-  ) / 2 ** 52 * pot;
+  const r = parseInt(sha(A.seed + ':arena').slice(0, 13), 16) /
+    2 ** 52 * pot;
 
   let acc = 0;
   let w = list[list.length - 1];
@@ -783,14 +810,15 @@ function arBet(ws, m) {
   if (!(a >= AR_MIN && a <= AR_MAX))
     return err('Ставка отклонена');
 
-  if (A.phase !== 'bet' || Date.now() >= A.end)
+  if (A.phase !== 'bet' || (A.end && Date.now() >= A.end))
     return err('Ставки закрыты');
 
   let b = A.bets.get(id);
 
   if (!b) {
-    if (A.bets.size >= AR_PLAYERS)
+    if (A.bets.size >= AR_PLAYERS) {
       return err('В раунде максимум ' + AR_PLAYERS + ' игроков');
+    }
 
     const used = new Set([...A.bets.values()].map(x => x.c));
     let c = 0;
@@ -807,10 +835,18 @@ function arBet(ws, m) {
   }
 
   b.bet = Math.round((b.bet + a) * 100) / 100;
+
+  // Как только второй уникальный игрок сделал ставку,
+  // начинается 30-секундный таймер.
+  if (A.bets.size >= 2 && A.end === 0) {
+    A.end = Date.now() + AR_BET;
+    all(arState());
+    setTimeout(arClose, AR_BET);
+  }
+
   arPush();
 }
 
-// Подключение игроков
 wss.on('connection', ws => {
   ws.user = {
     id: 'g' + crypto.randomBytes(4).toString('hex')
@@ -822,6 +858,7 @@ wss.on('connection', ws => {
   const rl = setInterval(() => ws.msgs = 0, 1000);
 
   clients.add(ws);
+  pushOnline();
 
   send(ws, {
     t: 'hi',
@@ -830,9 +867,6 @@ wss.on('connection', ws => {
     hist,
     online: clients.size
   });
-
-  // Обновляем онлайн у всех
-  pushOnline();
 
   if (round) {
     send(ws, {
@@ -848,10 +882,7 @@ wss.on('connection', ws => {
       });
     }
 
-    send(ws, {
-      t: 'players',
-      list: list()
-    });
+    send(ws, { t: 'players', list: list() });
   }
 
   send(ws, arState());
@@ -885,8 +916,7 @@ wss.on('connection', ws => {
           t: 'hi',
           id: u.id,
           now: Date.now(),
-          hist,
-          online: clients.size
+          hist
         });
 
         send(ws, arState());
@@ -894,19 +924,21 @@ wss.on('connection', ws => {
     } else if (m.t === 'bet') {
       const a = Math.round(+m.amount * 100) / 100;
 
-      if (!round || round.phase !== 'wait')
+      if (!round || round.phase !== 'wait') {
         return send(ws, {
           t: 'err',
           refund: 1,
           msg: 'Раунд уже начался'
         });
+      }
 
-      if (round.bets.has(id) || !(a >= MIN_BET && a <= MAX_BET))
+      if (round.bets.has(id) || !(a >= MIN_BET && a <= MAX_BET)) {
         return send(ws, {
           t: 'err',
           refund: 1,
           msg: 'Ставка отклонена'
         });
+      }
 
       round.bets.set(id, {
         id,
@@ -933,7 +965,6 @@ wss.on('connection', ws => {
       if (mult >= round.point) return;
 
       b.m = mult;
-
       send(ws, { t: 'cashed', m: mult });
       all({ t: 'out', id, m: mult });
     }
@@ -942,8 +973,6 @@ wss.on('connection', ws => {
   ws.on('close', () => {
     clients.delete(ws);
     clearInterval(rl);
-
-    // Обновляем онлайн после отключения
     pushOnline();
   });
 });
