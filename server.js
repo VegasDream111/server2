@@ -113,6 +113,7 @@ function checkToken(tok) {
     return JSON.parse(Buffer.from(pl, 'base64url').toString()).exp > Date.now();
   } catch { return false; }
 }
+
 // ---------- маршруты ----------
 const routes = {};
 const ok = (extra) => Object.assign({ ok: true }, extra || {});
@@ -128,6 +129,7 @@ routes['POST /api/promo/redeem'] = (req, b, ip) => {
   if (pr.redeemedBy.includes(u.id)) return ok({ rewardType: pr.rewardType, amount: pr.amount, alreadyRedeemed: true });
   if (!pr.active) return fail(400, 'Промокод отключён');
   if (pr.used >= pr.limit) return fail(400, 'Лимит активаций исчерпан');
+    if (pr.used >= pr.limit) return fail(400, 'Лимит активаций исчерпан');
   if (u.web && WEB_ONE_PER_IP) {
     pr.ips = pr.ips || [];
     const h = sha('ip:' + ip).slice(0, 16);
@@ -238,6 +240,7 @@ adminRoutes['POST /api/admin/promos/disable'] = (req, b) => {
   const p = db.promos[String(b.code || '').toUpperCase()]; if (!p) return fail(404, 'Промокод не найден');
   p.active = false; save(); return ok();
 };
+
 function handleHttp(req, res) {
   const cors = { 'access-control-allow-origin': ALLOWED_ORIGIN, 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization', 'access-control-max-age': '86400' };
   const out = (status, body) => { res.writeHead(status, Object.assign({ 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, cors)); res.end(JSON.stringify(body)); };
@@ -288,7 +291,7 @@ function crash() {
 }
 
 // ===== АРЕНА: только реальные игроки, победитель выбирается по хешу =====
-const AR_BET = +process.env.AR_BET_MS || 10000, AR_SPIN = +process.env.AR_SPIN_MS || 6500, AR_RES = +process.env.AR_RES_MS || 5500;
+const AR_BET = +process.env.AR_BET_MS || 30000, AR_SPIN = +process.env.AR_SPIN_MS || 6500, AR_RES = +process.env.AR_RES_MS || 5500;
 const AR_PRIZE = .85, AR_JP = .10, AR_MIN = 1, AR_MAX = 10000, AR_PLAYERS = 40; // 5% комиссия + 10% в джекпот
 const A = { n: 0, jp: 0, phase: 'bet', bets: new Map(), seed: '', hash: '', end: 0, off: 0, winner: null };
 const arList = () => [...A.bets.values()].map(b => ({ id: b.id, nm: b.nm, bet: b.bet, c: b.c }));
