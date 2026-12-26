@@ -234,6 +234,8 @@ routes['POST /api/claw'] = (req, b, ip) => {
   return ok({ lucky, free: CLAW_FREE - p.claw.used });
 };
 
+routes['GET /api/version'] = () => ok({ version: 3, arena: A.phase, players: A.bets.size, timer: AR_BET / 1000 });
+
 // ----- админка -----
 routes['POST /api/admin/login'] = (req, b, ip) => {
   if (!ADMIN_KEY) return fail(500, 'ADMIN_KEY не задан на сервере (Render → Environment)');
@@ -369,7 +371,8 @@ function arBet(ws, m) {
   const a = Math.round(+m.amount * 100) / 100, id = ws.user.id;
   const err = msg => { send(ws, { t: 'ar_err', refund: a > 0 ? a : 0, msg }); send(ws, { t: 'ar_players', jp: A.jp, list: arList() }); };
   if (!(a >= AR_MIN && a <= AR_MAX)) return err('Ставка отклонена');
-  if (A.phase !== 'waiting' && (A.phase !== 'bet' || Date.now() >= A.end)) return err('Ставки закрыты');
+  if (A.phase === 'bet' && Date.now() >= A.end) { clearTimeout(arTimer); arClose(); }   // таймер не сработал вовремя
+  if (A.phase !== 'waiting' && A.phase !== 'bet') return err('Идёт розыгрыш, подождите несколько секунд');
   let b = A.bets.get(id);
   if (!b) {
     if (A.bets.size >= AR_PLAYERS) return err('В раунде максимум ' + AR_PLAYERS + ' игроков');
@@ -424,4 +427,11 @@ wss.on('connection', ws => {
 });
 
 startRound(); arStart();
+// страховка: если раунд арены где-то застрял, запускаем его дальше
+let arSpinAt = 0;
+setInterval(() => {
+  if (A.phase === 'bet' && Date.now() > A.end + 2000) { clearTimeout(arTimer); arClose(); }
+  if (A.phase !== 'spin') arSpinAt = 0; else if (!arSpinAt) arSpinAt = Date.now(); else if (Date.now() - arSpinAt > AR_SPIN + AR_RES + 5000) arStart();
+}, 2000);
+console.log('арена: версия 3 (ждёт 2 игроков, таймер ' + AR_BET / 1000 + ' с)');
 console.log('crash server on :' + PORT);
