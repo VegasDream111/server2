@@ -338,7 +338,7 @@ let ot = null;
 const pushOnline = () => { if (!ot) ot = setTimeout(() => { ot = null; all({ t: 'online_count', count: onlineCount() }); }, 500); };
 
 // ===== АРЕНА: только реальные игроки, победитель выбирается по хешу =====
-const AR_BET = +process.env.AR_BET_MS || 10000, AR_SPIN = +process.env.AR_SPIN_MS || 6500, AR_RES = +process.env.AR_RES_MS || 5500;
+const AR_BET = +process.env.AR_BET_MS || 30000, AR_SPIN = +process.env.AR_SPIN_MS || 6500, AR_RES = +process.env.AR_RES_MS || 5500;
 const AR_PRIZE = .85, AR_JP = .10, AR_MIN = 1, AR_MAX = 100000, AR_PLAYERS = 40; // 5% комиссия + 10% в джекпот
 const A = { n: 0, jp: 0, phase: 'bet', bets: new Map(), seed: '', hash: '', end: 0, off: 0, winner: null };
 const arList = () => [...A.bets.values()].map(b => ({ id: b.id, nm: b.nm, bet: b.bet, c: b.c }));
@@ -346,14 +346,16 @@ const arState = () => ({ t: 'ar_state', phase: A.phase, n: A.n, off: A.off, end:
 let apt = null; const arPush = () => { if (!apt) apt = setTimeout(() => { apt = null; all({ t: 'ar_players', jp: A.jp, list: arList() }); }, 250); };
 function arStart() {
   A.n++; A.seed = crypto.randomBytes(16).toString('hex'); A.hash = sha(A.seed);
-  A.phase = 'bet'; A.bets = new Map(); A.winner = null; A.off = Math.random() * 4; A.end = Date.now() + AR_BET;
-  all(arState()); setTimeout(arClose, AR_BET);
+  A.phase = 'waiting'; A.bets = new Map(); A.winner = null; A.off = Math.random() * 4; A.end = 0;
+  all(arState());                              // таймер не идёт, пока не поставят двое
+}
+let arTimer = null;
+function arCheck() {                           // двое есть: пуск таймера; стало меньше: снова ждём
+  if (A.phase === 'waiting' && A.bets.size >= 2) { A.phase = 'bet'; A.end = Date.now() + AR_BET; arTimer = setTimeout(arClose, AR_BET); all(arState()); }
+  else if (A.phase === 'bet' && A.bets.size < 2) { clearTimeout(arTimer); A.phase = 'waiting'; A.end = 0; all(arState()); }
+  else arPush();
 }
 function arClose() {
-  if (A.bets.size < 2) {                       // одному играть не с кем: возврат ставки
-    for (const b of A.bets.values()) clients.forEach(c => { if (c.user.id === b.id) send(c, { t: 'ar_refund', amount: b.bet }); });
-    return arStart();
-  }
   const list = arList(), pot = list.reduce((a, p) => a + p.bet, 0);
   const r = parseInt(sha(A.seed + ':arena').slice(0, 13), 16) / 2 ** 52 * pot;
   let acc = 0, w = list[list.length - 1];
@@ -367,14 +369,14 @@ function arBet(ws, m) {
   const a = Math.round(+m.amount * 100) / 100, id = ws.user.id;
   const err = msg => { send(ws, { t: 'ar_err', refund: a > 0 ? a : 0, msg }); send(ws, { t: 'ar_players', jp: A.jp, list: arList() }); };
   if (!(a >= AR_MIN && a <= AR_MAX)) return err('Ставка отклонена');
-  if (A.phase !== 'bet' || Date.now() >= A.end) return err('Ставки закрыты');
+  if (A.phase !== 'waiting' && (A.phase !== 'bet' || Date.now() >= A.end)) return err('Ставки закрыты');
   let b = A.bets.get(id);
   if (!b) {
     if (A.bets.size >= AR_PLAYERS) return err('В раунде максимум ' + AR_PLAYERS + ' игроков');
     const used = new Set([...A.bets.values()].map(x => x.c)); let c = 0; while (used.has(c)) c++;
     b = { id, nm: ws.user.nm, bet: 0, c }; A.bets.set(id, b);
   }
-  b.bet = Math.round((b.bet + a) * 100) / 100; arPush();
+  b.bet = Math.round((b.bet + a) * 100) / 100; arCheck();
 }
 
 wss.on('connection', ws => {
@@ -413,7 +415,12 @@ wss.on('connection', ws => {
       b.m = mult; send(ws, { t: 'cashed', m: mult }); all({ t: 'out', id, m: mult });
     }
   });
-  ws.on('close', () => { clients.delete(ws); clearInterval(rl); pushOnline(); });
+  ws.on('close', () => {
+    clients.delete(ws); clearInterval(rl); pushOnline();
+    // при обрыве связи игра сама возвращает ставку, поэтому убираем её и из раунда
+    const gone = ws.user.id;
+    if ((A.phase === 'waiting' || A.phase === 'bet') && ![...clients].some(c => c.user.id === gone) && A.bets.delete(gone)) arCheck();
+  });
 });
 
 startRound(); arStart();
